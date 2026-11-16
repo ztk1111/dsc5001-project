@@ -1,0 +1,8 @@
+# 等价的 pip 依赖清单（备用；conda 环境优先，见 environment.yml）
+pandas
+numpy
+scikit-learn
+matplotlib
+tqdm
+pyarrow
+tabulate

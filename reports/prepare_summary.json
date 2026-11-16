@@ -1,0 +1,11 @@
+{
+  "n_raw_messages": 670636,
+  "n_bulk_email": 605302,
+  "n_after_dedupe": 604259,
+  "n_analysis_sample": 595246,
+  "click_rate_7d": 0.011328089562970604,
+  "n_clients": 14269,
+  "n_campaigns": 401,
+  "sent_min": "2021-05-19 07:00:19",
+  "sent_max": "2023-04-14 12:41:44"
+}

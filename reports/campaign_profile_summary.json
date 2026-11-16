@@ -1,0 +1,21 @@
+{
+  "variance": {
+    "var_total": 0.011199782765209098,
+    "var_between": 0.00013437586672961673,
+    "var_within": 0.011065406898479482,
+    "icc": 0.011998077957997604,
+    "campaign_rate_min": 0.0,
+    "campaign_rate_max": 0.2,
+    "campaign_rate_median": 0.010948905109489052
+  },
+  "cluster": {
+    "best_k": 2,
+    "silhouette": 0.7808525574036809
+  },
+  "kruskal_p": 0.1408076516305223,
+  "weighted_rates_by_cluster": {
+    "0": 0.010337915837878506,
+    "1": 0.002909796314258002
+  },
+  "min_rows": 1000
+}

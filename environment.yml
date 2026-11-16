@@ -1,0 +1,19 @@
+# DSC 5001 项目 conda 环境
+# 创建: conda env create -f environment.yml
+# 激活: conda activate 5001
+#
+# 注意：本机 pip 若遇 SSL 干扰（SSLEOFError），请统一用 conda 安装包，
+# 不要混用 pip（原因与解决办法见 README.md「环境安装」）。
+name: 5001
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - pandas
+  - numpy
+  - scikit-learn
+  - matplotlib
+  - tqdm
+  - pyarrow
+  - tabulate
+  - pdfplumber
