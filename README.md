@@ -70,6 +70,7 @@ dsc5001-project/
 │   ├── evaluate.py           AP/ROC-AUC/Brier、Precision@容量、Lift、Coverage
 │   └── run_experiments.py    步骤 4：主驱动（调参 + RQ1/RQ2/RQ3 全流程）
 ├── notebooks/                （预留）探索性分析
+├── docs/                     项目文档：Team-Maple001-Proposal.pdf（原始 proposal）、design_v2.md（V2 序列版设计）
 ├── reports/                  全部输出报告与结果表（audit/experiment/tuning 等）
 └── scripts/
     └── parallel_download.sh  并行分块下载器（服务器限速时的多连接下载）
