@@ -6,3 +6,4 @@ matplotlib
 tqdm
 pyarrow
 tabulate
+torch

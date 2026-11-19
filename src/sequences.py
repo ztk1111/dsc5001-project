@@ -5,7 +5,7 @@
   - 打分时刻（cutoff = 该 campaign 首次发送，与 V1 一致）只能看到此前的事件；
     一封周三发出、周六才被点击的邮件，对周五 cutoff 的打分不可见（响应事件
     以事件时间而非发送时间判断可见性）；
-  - 每行取最近 SEQ_LEN=32 个事件，不足左侧补零（pad），序列沿时间从旧到新，
+  - 每行取最近 SEQ_LEN=32 个事件，不足右侧补零（pad），序列沿时间从旧到新，
     最后一格恒为"最近一次事件"；
   - 输出三个数组：seq_type（1发送/2打开/3点击，0=pad）、seq_dt（事件距 cutoff
     的天数，log1p 压缩）、seq_mask（有效位）。
@@ -94,10 +94,10 @@ def build_sequences(sample: pd.DataFrame, events: pd.DataFrame,
         start = max(0, end - seq_len)
         take = slice(start, end)
         k = end - start
-        seq_type[i, seq_len - k:] = client_types[clients[i]][take]
+        seq_type[i, :k] = client_types[clients[i]][take]
         dt = (cutoffs[i] - times[take]) / np.timedelta64(1, "D")
-        seq_dt[i, seq_len - k:] = np.log1p(np.maximum(dt, 0)).astype(np.float32)
-        seq_mask[i, seq_len - k:] = True
+        seq_dt[i, :k] = np.log1p(np.maximum(dt, 0)).astype(np.float32)
+        seq_mask[i, :k] = True
     return {"seq_type": seq_type, "seq_dt": seq_dt, "seq_mask": seq_mask}
 
 

@@ -17,3 +17,6 @@ dependencies:
   - pyarrow
   - tabulate
   - pdfplumber
+  - pip
+  - pip:
+      - torch

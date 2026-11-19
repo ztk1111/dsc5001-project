@@ -7,19 +7,17 @@
      - Rule  平滑历史点击率（廉价规则对照）
      - Pool  事件嵌入平均池化（同信息、不按顺序读的对照）
      - GRU   顺序读事件的序列模型
-     另附 V1 最优模型（RF-SetB）在同一 holdout 的结果作参照；
   4. holdout 评估 AP/AUC/Brier + 每场 campaign 容量选人；
   5. 关键输出：GRU − Rule 的每场差距是否稳定（campaign 分块 bootstrap 95% CI、
      分时期稳定性），回答"顺序读记录有没有额外价值"。
 
 输出: reports/results_v2_metrics.csv / results_v2_per_campaign.csv /
       results_v2_gap_bootstrap.csv / v2_report.md / figures/v2_gap.png
-用法: python -m src.train_v2 [--epochs 20] [--skip-train](只跑规则)
+用法: python -m src.train_v2 [--epochs 20]
 """
 from __future__ import annotations
 
 import argparse
-import json
 
 import matplotlib
 matplotlib.use("Agg")
@@ -27,32 +25,38 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.metrics import average_precision_score, roc_auc_score
 
 from src import config
 from src.evaluate import (aggregate_selection, classification_metrics,
-                          selection_metrics_per_campaign)
-from src.features import build_features
-from src.models_v2 import (SeqNet, build_v2_matrices, predict_torch,
+                          paired_selection_gaps, selection_metrics_per_campaign)
+from src.features import build_features, campaign_cutoffs, campaign_first_send
+from src.models_v2 import (SeqNet, build_v2_matrices, predict_torch, score_checkpoint,
                            rule_scores, standardize_apply, standardize_fit,
                            topic_apply, topic_fit, train_torch)
-from src.sequences import SEQ_LEN, SEQ_PATH, build_sequences
+from src.sequences import SEQ_LEN, build_sequences
 from src.split import make_temporal_splits
 
-CAPS = (0.10, 0.20, 0.30)
-B = 1000  # bootstrap 次数
-
-
-def load_all() -> tuple[pd.DataFrame, dict[str, np.ndarray], pd.DataFrame]:
+def load_all() -> tuple[pd.DataFrame, pd.DataFrame, dict[str, np.ndarray]]:
     sample = pd.read_parquet(config.ANALYSIS_SAMPLE_PATH)
     events = pd.read_parquet(config.EMAIL_EVENTS_PATH)
-    if SEQ_PATH.exists():
-        arrays = dict(np.load(SEQ_PATH))
-    else:
-        print("[v2] sequences.npz 不存在，现场构建 ...")
-        arrays = build_sequences(sample, events, SEQ_LEN)
-        np.savez_compressed(SEQ_PATH, **arrays)
+    arrays = build_sequences(sample, events, SEQ_LEN)
     return sample, events, arrays
+
+
+def early_stop_indices(sample: pd.DataFrame, cutoffs: pd.Series,
+                       development: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    keys = ["campaign_type", "campaign_id"]
+    dev = sample.iloc[development][keys + ["sent_at"]].assign(
+        cutoff=cutoffs.iloc[development].to_numpy())
+    starts = dev.groupby(keys, observed=True)["cutoff"].first().sort_values()
+    if len(starts) < 2:
+        raise ValueError("早停至少需要两个开发集 campaign")
+    boundary = starts.iloc[int(0.9 * len(starts))]
+    validation = dev["cutoff"] >= boundary
+    mature = dev["sent_at"] + pd.Timedelta(days=config.CLICK_WINDOW_DAYS) <= boundary
+    if not (mature & ~validation).any() or not validation.any():
+        raise ValueError("早停集为空，请检查 campaign 时间覆盖")
+    return development[(mature & ~validation).to_numpy()], development[validation.to_numpy()]
 
 
 def main() -> None:
@@ -72,6 +76,8 @@ def main() -> None:
     pos = eligible["_sample_pos"].to_numpy()           # eligible -> 样本行号
     hold = splits["holdout"]
     tr_rows, va_rows = pos[hold.train], pos[hold.valid]  # 样本行号
+    fit_rows, stop_rows = early_stop_indices(sample, campaign_cutoffs(sample, events), tr_rows)
+    print(f"[v2] 开发拟合 {len(fit_rows):,}；早停验证 {len(stop_rows):,}")
 
     y_all = mats["y"]
     prev_train = float(y_all[tr_rows].mean())
@@ -81,9 +87,9 @@ def main() -> None:
     print(f"[v2] Rule 就绪（训练集流行率 {prev_train:.4%}）")
 
     # ---- 2) 池化与 GRU ----
-    fill_l, mean_l, std_l = standardize_fit(mats["long"][tr_rows])
-    fill_a, mean_a, std_a = standardize_fit(mats["num_a"][tr_rows])
-    vocab = topic_fit(mats["topic"][tr_rows])
+    fill_l, mean_l, std_l = standardize_fit(mats["long"][fit_rows])
+    fill_a, mean_a, std_a = standardize_fit(mats["num_a"][fit_rows])
+    vocab = topic_fit(mats["topic"][fit_rows])
 
     tensors = {
         "seq_type": torch.as_tensor(arrays["seq_type"], dtype=torch.long,
@@ -101,35 +107,38 @@ def main() -> None:
         "topic_x": torch.as_tensor(topic_apply(mats["topic"], vocab),
                                    dtype=torch.long, device=device),
         "y": torch.as_tensor(y_all, dtype=torch.float32, device=device),
-        "sent_rank": torch.as_tensor(
-            sample["sent_at"].rank(method="first").to_numpy(),
-            dtype=torch.float32),
     }
-    tr_idx = torch.as_tensor(tr_rows)
     va_idx = np.asarray(va_rows)
 
     predictions: dict[str, np.ndarray] = {"Rule": rule_va}
     for name, mode in (("Pool", "pool"), ("GRU", "gru")):
         print(f"[v2] 训练 {name} ...")
         model = SeqNet(n_topics=len(vocab), mode=mode, hidden=args.hidden)
-        model, curve = train_torch(model, tensors, va_idx, tr_idx.numpy(),
+        model, curve = train_torch(model, tensors, stop_rows, fit_rows,
                                    device=device, epochs=args.epochs,
                                    log_prefix=name)
         predictions[name] = predict_torch(model, tensors, va_idx, device)
         print(f"[v2] {name} 完成（验证曲线 {len(curve)} 轮, best={max(curve):.4f}）")
-        torch.save(model.state_dict(),
-                   config.INTERIM_DIR / f"v2_{mode}.pt")
+        checkpoint = config.INTERIM_DIR / f"v2_{mode}.pt"
+        torch.save({
+            "state_dict": {key: value.cpu() for key, value in model.state_dict().items()},
+            "model_args": {"n_topics": len(vocab), "mode": mode, "hidden": args.hidden},
+            "topic_vocab": vocab, "seq_len": SEQ_LEN,
+            "long_scaler": [value.tolist() for value in (fill_l, mean_l, std_l)],
+            "context_scaler": [value.tolist() for value in (fill_a, mean_a, std_a)],
+        }, checkpoint)
+        probe = va_idx[:64]
+        reloaded = score_checkpoint(
+            checkpoint, {key: value[probe] for key, value in mats.items()},
+            {key: value[probe] for key, value in arrays.items()})
+        np.testing.assert_allclose(reloaded, predictions[name][:len(probe)],
+                                   atol=2e-5, rtol=2e-4)
 
     y_va = y_all[va_idx]
     rows = []
     for name, score in predictions.items():
         rows.append({"model": name,
                      **classification_metrics(y_va, score)})
-    v1 = pd.read_csv(config.REPORT_DIR / "results_holdout_metrics.csv")
-    for _, r in v1[v1["model"].isin(["constant", "RF-B"])].iterrows():
-        rows.append({"model": f"V1:{r['model']}", "ap": r["ap"],
-                     "roc_auc": r["roc_auc"], "brier": r["brier"],
-                     "n": r["n"], "prevalence": r["prevalence"]})
     metrics = pd.DataFrame(rows).sort_values("ap", ascending=False)
     metrics.to_csv(config.REPORT_DIR / "results_v2_metrics.csv", index=False)
     print("\n[v2] holdout 指标:\n", metrics.to_string(index=False))
@@ -149,49 +158,35 @@ def main() -> None:
     per_all.to_csv(config.REPORT_DIR / "results_v2_per_campaign.csv",
                    index=False)
 
-    rng = np.random.default_rng(config.RANDOM_SEED)
-    boot_rows, period_rows = [], []
-    wide = per_all.pivot_table(index=["campaign_type", "campaign_id", "capacity"],
-                               columns="model", values="precision_at_k")
-    wide = wide.reset_index()
-    for cap in CAPS:
-        g = wide[wide["capacity"] == cap]
-        gap = (g["GRU"] - g["Rule"]).to_numpy()
-        boot = np.array([rng.choice(gap, size=len(gap), replace=True).mean()
-                         for _ in range(B)])
-        boot_rows.append({
-            "capacity": cap, "mean_gap": gap.mean(),
-            "ci_low": np.percentile(boot, 2.5), "ci_high": np.percentile(boot, 97.5),
-            "share_positive": float((gap > 0).mean()), "n_campaigns": len(gap)})
-    # 分时期稳定性：holdout 按发送时间三等分
-    hold_df["period"] = pd.qcut(hold_df["sent_at"], 3,
-                                labels=["早", "中", "晚"])
     key = ["campaign_type", "campaign_id"]
-    camp_period = hold_df.groupby(key, observed=True)["period"].agg(
-        lambda s: s.mode().iloc[0])
-    wide_p = wide.merge(camp_period.reset_index(), on=key, how="left")
-    for cap in CAPS:
-        for period, g in wide_p[wide_p["capacity"] == cap].groupby("period"):
-            boot_rows.append({
-                "capacity": f"{cap:g}|{period}",
-                "mean_gap": (g["GRU"] - g["Rule"]).mean(),
-                "ci_low": np.nan, "ci_high": np.nan,
-                "share_positive": float(((g["GRU"] - g["Rule"]) > 0).mean()),
-                "n_campaigns": len(g)})
-    boot = pd.DataFrame(boot_rows)
+    starts = campaign_first_send(events)
+    contrasts = [("GRU", "Rule"), ("GRU", "Pool")]
+    boot = paired_selection_gaps(per_all, starts, contrasts)
     boot.to_csv(config.REPORT_DIR / "results_v2_gap_bootstrap.csv", index=False)
+    wide = per_all.pivot(index=key + ["capacity"], columns="model",
+                         values="precision_at_k").reset_index()
+    campaign_order = starts.reindex(pd.MultiIndex.from_frame(wide[key].drop_duplicates()))
+    campaign_order = campaign_order.sort_values(kind="stable")
+    periods = pd.Series(index=campaign_order.index, dtype="object")
+    for label, positions in zip(("早", "中", "晚"), np.array_split(np.arange(len(periods)), 3)):
+        periods.iloc[positions] = label
+    wide = wide.join(periods.rename("period"), on=key)
+    periods_table = (
+        wide.assign(gru_minus_rule=wide["GRU"] - wide["Rule"],
+                    gru_minus_pool=wide["GRU"] - wide["Pool"])
+        .groupby(["capacity", "period"])[["gru_minus_rule", "gru_minus_pool"]]
+        .agg(["mean", "count"]).reset_index()
+    )
 
     # ---- 4) 图 ----
     fig, ax = plt.subplots(figsize=(7, 4.5))
-    plot_df = boot[boot["capacity"].isin(CAPS)]
-    ax.errorbar(plot_df["capacity"], plot_df["mean_gap"],
-                yerr=[plot_df["mean_gap"] - plot_df["ci_low"],
-                      plot_df["ci_high"] - plot_df["mean_gap"]],
-                fmt="o-", capsize=4, color="#4C72B0", label="GRU − Rule")
+    for contrast, group in boot.groupby("contrast"):
+        line, = ax.plot(group["capacity"], group["mean_gap"], "o-", label=contrast)
+        ax.vlines(group["capacity"], group["ci_low"], group["ci_high"], color=line.get_color())
     ax.axhline(0, color="#C44E52", ls="--", lw=1)
     ax.set_xlabel("Capacity")
-    ax.set_ylabel("Per-campaign precision gap (GRU − Rule)")
-    ax.set_title("Does sequential reading beat the smoothed-rate rule?")
+    ax.set_ylabel("Mean paired per-campaign precision gap")
+    ax.set_title("Capacity selection: GRU vs Rule and Pool")
     ax.legend()
     fig.tight_layout()
     (config.REPORT_DIR / "figures").mkdir(exist_ok=True)
@@ -210,15 +205,17 @@ def main() -> None:
                    .assign(model=m)
                    for m in predictions]).to_markdown(index=False,
                                                        floatfmt=".4f"),
-        "\n## GRU − Rule 的每场差距（campaign 分块 bootstrap, 95% CI）\n",
+        "\n## 配对精度差（按活动首发所在周分块，近似 95% CI）\n",
         boot.to_markdown(index=False, floatfmt=".4f"),
+        "\n## 按活动首发时间分三段（描述性结果）\n",
+        periods_table.to_markdown(index=False, floatfmt=".4f"),
         "\n结论要点：",
         f"- GRU vs Rule 的 AP 差 = "
         f"{metrics.loc[metrics.model=='GRU','ap'].iloc[0] - metrics.loc[metrics.model=='Rule','ap'].iloc[0]:+.4f}；"
         f"GRU vs Pool 的 AP 差 = "
         f"{metrics.loc[metrics.model=='GRU','ap'].iloc[0] - metrics.loc[metrics.model=='Pool','ap'].iloc[0]:+.4f}"
-        "（Pool 与 GRU 同信息、只差顺序读取）。",
-        "- 若 GRU≈Pool≈Rule：简单规则已利用大部分历史价值（同样是有用结论）。",
+        "。两者输入相同但架构不同，差值不能单独归因于顺序。",
+        "- Pool / GRU 使用正类加权训练，未校准输出仅作排序分数；Brier 用于检验其概率误差。",
         "图: figures/v2_gap.png",
     ]
     (config.REPORT_DIR / "v2_report.md").write_text("\n".join(lines),

@@ -24,6 +24,40 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from src import config
 
 
+def paired_selection_gaps(per_campaign: pd.DataFrame, starts: pd.Series,
+                          contrasts: list[tuple[str, str]]) -> pd.DataFrame:
+    """对配对的活动精度差，按固定 7 天连续日历块重采样。"""
+    keys = ["campaign_type", "campaign_id"]
+    wide = per_campaign.pivot(index=keys + ["capacity"], columns="model",
+                              values="precision_at_k").reset_index()
+    wide = wide.join(starts.rename("start"), on=keys).sort_values("start")
+    if wide["start"].isna().any():
+        raise ValueError("容量评估缺少 campaign 首发时间")
+    wide["block"] = (wide["start"].dt.normalize() - pd.Timestamp("1970-01-05")).dt.days // 7
+    rng = np.random.default_rng(config.RANDOM_SEED)
+    rows = []
+    for high, low in contrasts:
+        for capacity, group in wide.groupby("capacity"):
+            gap = group[high] - group[low]
+            if gap.isna().any():
+                raise ValueError(f"未配对的活动: {high} / {low}")
+            blocks = gap.groupby(group["block"]).agg(["sum", "count"])
+            if len(blocks) >= 2:
+                picks = rng.integers(len(blocks), size=(4000, len(blocks)))
+                means = (blocks["sum"].to_numpy()[picks].sum(axis=1)
+                         / blocks["count"].to_numpy()[picks].sum(axis=1))
+                lower, upper = np.quantile(means, [0.025, 0.975])
+            else:
+                lower, upper = np.nan, np.nan
+            rows.append({
+                "contrast": f"{high} − {low}", "capacity": capacity,
+                "mean_gap": gap.mean(), "ci_low": lower, "ci_high": upper,
+                "share_positive": (gap > 0).mean(), "n_campaigns": len(gap),
+                "n_blocks": len(blocks),
+            })
+    return pd.DataFrame(rows)
+
+
 # ---------------------------------------------------------------------------
 # RQ1: 预测质量
 # ---------------------------------------------------------------------------
@@ -94,7 +128,9 @@ def aggregate_selection(per_campaign: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for cap, g in per_campaign.groupby("capacity"):
         weighted = (g["precision_at_k"] * g["k"]).sum() / g["k"].sum()
-        weighted_random = (g["random_precision"] * g["n_campaign"]).sum() / g["n_campaign"].sum()
+        weighted_random = (g["random_precision"] * g["k"]).sum() / g["k"].sum()
+        selected_clicks = (g["precision_at_k"] * g["k"]).round().sum()
+        total_clicks = g["n_clicks_campaign"].sum()
         rows.append({
             "capacity": cap,
             "n_campaigns": len(g),
@@ -104,6 +140,9 @@ def aggregate_selection(per_campaign: pd.DataFrame) -> pd.DataFrame:
             "lift_campaign_mean": g["lift"].mean(),          # 零点击 campaign 的 NaN 被跳过
             "n_campaigns_lift_undefined": int(g["lift"].isna().sum()),
             "coverage_campaign_mean": g["coverage"].mean(),
+            "n_selected": int(g["k"].sum()),
+            "n_selected_clicks": int(selected_clicks),
+            "coverage_pooled": selected_clicks / total_clicks if total_clicks else np.nan,
         })
     return pd.DataFrame(rows)
 

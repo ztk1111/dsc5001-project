@@ -84,12 +84,12 @@ def _campaign_context_features(sample: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def build_set_a(sample: pd.DataFrame) -> pd.DataFrame:
+def build_set_a(sample: pd.DataFrame, cutoff: pd.Series) -> pd.DataFrame:
     """Set A：campaign 主题 + subject/设计指标 + 发送日历。"""
     parts = [
         _campaign_context_features(sample),
-        _calendar_features(sample["sent_at"]),
-        _holiday_distance_features(sample["sent_at"]),
+        _calendar_features(cutoff),
+        _holiday_distance_features(cutoff),
     ]
     return pd.concat(parts, axis=1)
 
@@ -101,6 +101,15 @@ def campaign_first_send(events: pd.DataFrame) -> pd.Series:
     """每个 campaign（type+id）的首次观测发送时间（名为 cutoff），作为信息截止线。"""
     return (events.groupby(["campaign_type", "campaign_id"], observed=True)["sent_at"]
             .min().rename("cutoff"))
+
+
+def campaign_cutoffs(sample: pd.DataFrame, events: pd.DataFrame) -> pd.Series:
+    """按样本原行序返回各 campaign 的首次观测发送时间。"""
+    keys = ["campaign_type", "campaign_id"]
+    cutoff = sample[keys].join(campaign_first_send(events), on=keys)["cutoff"]
+    if cutoff.isna().any():
+        raise ValueError("部分分析行缺少 campaign 首发时间")
+    return cutoff
 
 
 def _count_response_before_cutoff(left: pd.DataFrame, resp: pd.DataFrame,
@@ -199,7 +208,7 @@ def build_history_features(sample: pd.DataFrame, events: pd.DataFrame) -> pd.Dat
 def build_features(sample: pd.DataFrame,
                    events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """构建 Set A / Set B 特征矩阵，返回 (Xa, Xb, meta)。"""
-    Xa = build_set_a(sample)
+    Xa = build_set_a(sample, campaign_cutoffs(sample, events))
     Xb_hist = build_history_features(sample, events)
     Xb = pd.concat([Xa, Xb_hist], axis=1)
     meta = {

@@ -245,14 +245,19 @@ def main() -> None:
     first = rq3_parts[0]
     random_rows = []
     for cap, g in first.groupby("capacity"):   # 随机对照的期望精度 = campaign 点击率
+        expected_hits = (g["random_precision"] * g["k"]).sum()
+        total_clicks = g["n_clicks_campaign"].sum()
+        nonempty = g["n_clicks_campaign"] > 0
         random_rows.append({
             "model": "random", "capacity": cap, "n_campaigns": len(g),
             "precision_campaign_mean": g["random_precision"].mean(),
-            "precision_recipient_weighted":
-                (g["random_precision"] * g["n_campaign"]).sum() / g["n_campaign"].sum(),
-            "lift_campaign_mean": 1.0,
-            "n_campaigns_lift_undefined": 0,
-            "coverage_campaign_mean": np.nan,
+            "precision_recipient_weighted": expected_hits / g["k"].sum(),
+            "lift_campaign_mean": 1.0 if nonempty.any() else np.nan,
+            "n_campaigns_lift_undefined": int((~nonempty).sum()),
+            "coverage_campaign_mean": (g.loc[nonempty, "k"] / g.loc[nonempty, "n_campaign"]).mean(),
+            "n_selected": int(g["k"].sum()),
+            "n_selected_clicks": expected_hits,
+            "coverage_pooled": expected_hits / total_clicks if total_clicks else np.nan,
         })
     rq3_summary = pd.concat(summary_rows + [pd.DataFrame(random_rows)],
                             ignore_index=True)

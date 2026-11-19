@@ -117,7 +117,7 @@ class SeqNet(nn.Module):
             packed = nn.utils.rnn.pack_padded_sequence(
                 emb, lengths.cpu(), batch_first=True, enforce_sorted=False)
             _, h_n = self.encoder(packed)
-            state = h_n[-1]
+            state = h_n[-1].masked_fill(~seq_mask.any(dim=1, keepdim=True), 0)
         else:  # 平均池化：对有效事件取均值（无有效事件时全零）
             mask = seq_mask.unsqueeze(-1).to(emb.dtype)
             summed = (emb * mask).sum(dim=1)
@@ -127,25 +127,19 @@ class SeqNet(nn.Module):
 
 
 def train_torch(model: SeqNet, tensors: dict[str, torch.Tensor],
-                val_idx: np.ndarray, train_idx: np.ndarray,
+                es_i: np.ndarray, tr_i: np.ndarray,
                 *, device: str, epochs: int = 20, batch: int = 4096,
                 lr: float = 1e-3, patience: int = 3,
                 log_prefix: str = "") -> tuple[SeqNet, list[float]]:
-    """按时间排序取训练尾部 10% 做早停验证；返回最优模型与验证 AP 曲线。"""
+    """在调用方提供的开发集时间验证切分上早停。"""
     from sklearn.metrics import average_precision_score
 
     model = model.to(device)
-    pos_w = torch.tensor([(train_idx.size - tensors["y"][train_idx].sum().item())
-                          / max(tensors["y"][train_idx].sum().item(), 1.0)],
+    positives = tensors["y"][tr_i].sum().item()
+    pos_w = torch.tensor([(tr_i.size - positives) / max(positives, 1.0)],
                          device=device)
     lossf = nn.BCEWithLogitsLoss(pos_weight=pos_w)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
-
-    # 训练内验证 = 训练集按 sent_at 排序的尾部（时间上最晚），不触碰 holdout
-    order = tensors["sent_rank"][train_idx].numpy().argsort(kind="mergesort")
-    cut = int(len(order) * 0.9)
-    tr_i = train_idx[order[:cut]]
-    es_i = train_idx[order[cut:]]
 
     best_ap, best_state, bad, ap_curve = -1.0, None, 0, []
     for epoch in range(epochs):
@@ -161,13 +155,9 @@ def train_torch(model: SeqNet, tensors: dict[str, torch.Tensor],
             loss.backward()
             opt.step()
         model.eval()
-        with torch.no_grad():
-            val_logits = model(*(tensors[k][es_i] for k in
-                                 ("seq_type", "seq_dt", "seq_mask",
-                                  "long_x", "num_x", "topic_x")))
         ap = average_precision_score(
             tensors["y"][es_i].cpu().numpy(),
-            torch.sigmoid(val_logits).cpu().numpy())
+            predict_torch(model, tensors, es_i, device, batch=batch))
         ap_curve.append(float(ap))
         if ap > best_ap:
             best_ap, best_state, bad = ap, \
@@ -196,3 +186,29 @@ def predict_torch(model: SeqNet, tensors: dict[str, torch.Tensor],
                           "long_x", "num_x", "topic_x")))
         out.append(torch.sigmoid(logits).cpu().numpy())
     return np.concatenate(out)
+
+
+def score_checkpoint(path, matrices: dict[str, np.ndarray],
+                     sequences: dict[str, np.ndarray]) -> np.ndarray:
+    """用已保存的预处理参数在 CPU 对相同行序的矩阵和事件序列打分。"""
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    model = SeqNet(**saved["model_args"])
+    model.load_state_dict(saved["state_dict"])
+    count = len(matrices["topic"])
+    expected = (count, saved["seq_len"])
+    if any(sequences[key].shape != expected for key in ("seq_type", "seq_dt", "seq_mask")):
+        raise ValueError("序列形状与 checkpoint 或样本行数不匹配")
+    if count == 0:
+        return np.empty(0, dtype=np.float32)
+    tensors = {
+        "seq_type": torch.as_tensor(sequences["seq_type"], dtype=torch.long),
+        "seq_dt": torch.as_tensor(sequences["seq_dt"], dtype=torch.float32),
+        "seq_mask": torch.as_tensor(sequences["seq_mask"], dtype=torch.bool),
+        "long_x": torch.as_tensor(standardize_apply(
+            matrices["long"], *saved["long_scaler"]), dtype=torch.float32),
+        "num_x": torch.as_tensor(standardize_apply(
+            matrices["num_a"], *saved["context_scaler"]), dtype=torch.float32),
+        "topic_x": torch.as_tensor(topic_apply(matrices["topic"], saved["topic_vocab"]),
+                                   dtype=torch.long),
+    }
+    return predict_torch(model, tensors, np.arange(count), "cpu")
