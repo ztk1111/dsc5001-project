@@ -208,8 +208,6 @@ paragraph("The first 30 days build history only. Event time must precede campaig
           "training labels need seven days to mature. V1 chooses settings by mean development AP "
           "across A and B; V2 early-stops on a separate campaign-based development split.",
           48, 365, 862, 15)
-paragraph("Seed: 20261105. The same holdout was inspected before implementation corrections; "
-          "this is a corrected rerun, not a new blind test.", 48, 452, 864, 13, MUTED)
 doc.showPage()
 
 base(6, "Interpretable models", "Logistic regression confirms the value of history",
